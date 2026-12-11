@@ -95,6 +95,11 @@ td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 textarea{width:100%;min-height:360px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);font-size:16px;line-height:1.6}
 .modal{position:fixed;inset:0;background:color-mix(in srgb,#000 45%,transparent);display:grid;place-items:center;padding:16px;z-index:20}
 .modal>div{background:var(--bg);border-radius:16px;padding:22px;max-width:440px;width:100%}
+.acct{margin-top:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:15px}
+.top .acct button{background:var(--bg);color:var(--olive);border-color:var(--bg);min-height:38px;padding:6px 14px}
+.modal label{display:block;margin-top:12px;font-size:14px;font-weight:600}
+.modal input{width:100%;margin-top:4px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);font-size:16px}
+.modal .err{color:var(--red);font-size:14px;min-height:1.4em;margin:10px 0 0}
 .modal .row{display:flex;gap:10px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
 /* Kết quả */
 .score{display:grid;grid-template-columns:auto minmax(0,1fr);gap:28px;align-items:center}
@@ -139,7 +144,31 @@ const MODES = { mc: { min: 90, label: 'Chỉ trắc nghiệm', note: '60 câu, 9
 const KIND = { bank: 'Luyện theo chương', mix: 'Trộn từ ngân hàng' };
 const modeLabel = m => MODES[m] ? MODES[m].label : KIND[m] || '';
 const MIXN = 60, MIXMIN = 90;
-const store = { get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }, del(k) { try { localStorage.removeItem(k); } catch (e) {} } };
+// Tài khoản: USER = { uid, name }. Khi đăng nhập, lịch sử và bài làm dở lưu theo tài khoản (khóa "u:<uid>:...") và đẩy lên Firebase.
+let USER = null, cloudOk = false, scr = '', syncT = null;
+const ns = k => USER && k !== 'ca4-mode' ? 'u:' + USER.uid + ':' + k : k;
+const raw = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
+const store = { get(k, d) { return raw(ns(k), d); }, set(k, v) { try { localStorage.setItem(ns(k), JSON.stringify(v)); } catch (e) {} sync(k); }, del(k) { try { localStorage.removeItem(ns(k)); } catch (e) {} sync(k); } };
+const pushCloud = () => { if (USER && cloudOk && window.CA4_FB) window.CA4_FB.save(USER.uid, { name: USER.name, data: JSON.stringify({ hist: store.get('ca4-hist', []), run: store.get('ca4-run', null) }), upd: Date.now() }).catch(() => {}); };
+const sync = k => { if (!USER || (k !== 'ca4-hist' && k !== 'ca4-run')) return; clearTimeout(syncT); syncT = setTimeout(pushCloud, k === 'ca4-hist' ? 0 : 1500); };
+// Gọi từ phần Firebase khi trạng thái đăng nhập đổi. remote: dữ liệu trên mạng ({hist, run}), null nếu tài khoản mới, undefined nếu không đọc được.
+window.CA4_onUser = (u, remote) => {
+  USER = u ? { uid: u.uid, name: u.email.split('@')[0] } : null;
+  cloudOk = !!u && remote !== undefined;
+  if (USER) {
+    // Gộp: dữ liệu trên mạng + dữ liệu tài khoản trên máy này + kết quả làm khi chưa đăng nhập trên máy này
+    const anonH = raw('ca4-hist', []), anonR = raw('ca4-run', null), mine = store.get('ca4-hist', []);
+    const seen = new Map();
+    [...((remote && remote.hist) || []), ...mine, ...anonH].forEach(h => { const o = seen.get(h.at); if (!o || (h.r && !o.r)) seen.set(h.at, h); });
+    const hist = [...seen.values()].sort((a, b) => a.at - b.at).slice(-40);
+    hist.slice(0, -8).forEach(h => { delete h.r; });
+    const runs = [remote ? remote.run : store.get('ca4-run', null), anonR].filter(Boolean).sort((a, b) => b.start - a.start);
+    try { localStorage.removeItem('ca4-hist'); localStorage.removeItem('ca4-run'); } catch (e) {}
+    store.set('ca4-hist', hist);
+    if (runs[0]) store.set('ca4-run', runs[0]); else store.del('ca4-run');
+  }
+  if (D && scr === 'home') home();
+};
 let D = null, run = null, tick = null, mode = store.get('ca4-mode', 'mc'), view = { filter: 'all' };
 const norm = s => String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/[().,;:"']/g, ' ').replace(/\s+/g, ' ').trim();
 const fmt = ms => { ms = Math.max(0, ms); const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : String(m).padStart(2, '0')) + ':' + String(x).padStart(2, '0'); };
@@ -165,7 +194,7 @@ function correct(it, a) {
 }
 
 function home() {
-  clearInterval(tick);
+  clearInterval(tick); scr = 'home';
   const hist = store.get('ca4-hist', []);
   let saved = store.get('ca4-run', null);
   if (saved && !ex(saved)) { store.del('ca4-run'); saved = null; }
@@ -178,6 +207,7 @@ function home() {
     <div><h1>Phòng thi CA4 văn bằng 2 Công an</h1>
     <p>Phần trắc nghiệm Lý luận Nhà nước và Pháp luật: 48 câu một lựa chọn, 2 nhóm tình huống, 6 câu trả lời ngắn. Đồng hồ chạy như thi thật; nộp bài xong mới hiện đáp án, lời giải và phần kiến thức cần ôn.</p></div>
     <div class="sheet-art" aria-hidden="true">${art}</div>
+    <div class="acct">${USER ? `<span>Tài khoản: <b>${esc(USER.name)}</b>. ${cloudOk ? 'Kết quả lưu theo tài khoản, đăng nhập máy khác vẫn xem được.' : 'Chưa kết nối được máy chủ, kết quả tạm lưu trên máy này.'}</span><button id="logout">Đăng xuất</button>` : `<span>Chưa đăng nhập: kết quả chỉ lưu trên máy này.</span><button id="login">Đăng nhập hoặc tạo tài khoản</button>`}</div>
   </div></header>
   <main class="band"><div class="wrap">
     ${saved ? `<div class="resume"><div><b>Bài đang làm dở: ${esc(ex(saved).name)}</b><div class="small muted">Còn ${fmt(saved.end - Date.now())}. Đồng hồ vẫn chạy khi bạn rời trang.</div></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="pri" id="cont">Làm tiếp</button><button id="drop">Bỏ bài này</button></div></div>` : ''}
@@ -187,12 +217,14 @@ function home() {
     <div class="cards">${full.map(x => { const b = best(x.id); return `<div class="card"><span class="tag">${esc(x.src)}</span><h3>${esc(x.name)}</h3><span class="best">${b == null ? 'Chưa làm' : 'Tốt nhất: ' + b + '/60 câu'}</span><button class="pri" data-go="${x.id}">Bắt đầu thi</button></div>`; }).join('')}
     <div class="card"><span class="tag">Trộn từ ${nBank} câu luyện theo chương</span><h3>Đề trộn ngẫu nhiên ${MIXN} câu</h3><span class="best">${best('mix') == null ? 'Mỗi lần làm ra một đề mới' : 'Tốt nhất: ' + best('mix') + '/' + MIXN + ' câu'}</span><button class="pri" data-mix="1">Bắt đầu thi</button></div></div>
     <h2 style="margin-top:34px">Luyện theo chương</h2>
-    <p class="small muted">${nBank} câu một lựa chọn, ${D.chapters.length} bộ. Mỗi đề tối đa 40 câu, 1,5 phút một câu, nộp bài mới hiện đáp án. Bộ CEP có bảng đáp án gốc nhưng không kèm lời giải từng câu; hai bộ Word đã được soát lại đáp án, câu sửa có ghi lý do.</p>
+    <p class="small muted">${nBank} câu một lựa chọn, ${D.chapters.length} bộ. Mỗi đề tối đa 40 câu, 1,5 phút một câu, nộp bài mới hiện đáp án. Bộ CEP có bảng đáp án gốc, lời giải ngắn từng câu do người soạn viết; hai bộ Word đã được soát lại đáp án, câu sửa có ghi lý do.</p>
     <div class="chaps">${D.chapters.map(c => `<div class="chap"><div><h3>${esc(c.name)}</h3><span class="small muted">${esc(c.src)} · ${c.n} câu</span></div><div class="parts">${c.parts.map((p, i) => { const b = best(p.id), x = byId(p.id); return `<button data-go="${p.id}" aria-label="${esc(x.name)}">${c.parts.length > 1 ? 'Đề ' + (i + 1) : 'Làm đề'}<span class="s">${b == null ? 'câu ' + p.from + '-' + p.to : b + '/' + x.items.length}</span></button>`; }).join('')}</div></div>`).join('')}</div>
     <h2 style="margin-top:34px">Lịch sử làm bài</h2>
     ${hist.length ? `<div class="scroll"><table><thead><tr><th>Thời gian</th><th>Đề</th><th>Cách thi</th><th class="n">Đúng</th><th class="n">Điểm /70</th><th class="n">Thời gian làm</th><th></th></tr></thead><tbody>${hist.slice().reverse().map((h, i) => { const x = byId(h.id); return `<tr><td>${today(h.at)}</td><td>${esc(h.id === 'mix' ? 'Đề trộn ngẫu nhiên' : x ? x.name : h.id)}</td><td>${modeLabel(h.mode)}</td><td class="n">${h.ok}/${nOf(h)}</td><td class="n">${(h.ok * 70 / nOf(h)).toFixed(2)}</td><td class="n">${fmt(h.used)}</td><td>${h.r && (h.id === 'mix' || x) ? `<button data-rev="${hist.length - 1 - i}">Xem lại</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<p class="muted">Chưa có bài nào. Kết quả lưu trên trình duyệt này.</p>'}
     <p class="small muted" style="margin-top:30px">Đề minh họa là đề gốc Bộ Công an công bố ngày 17/6/2026 (không có đáp án chính thức; đáp án ở đây do người soạn giải). Bốn đề luyện tự soạn theo cấu trúc 2026, đáp án và lời giải đối chiếu Hiến pháp 2013 (sửa đổi 2025), Bộ luật Dân sự 2015, Bộ luật Hình sự 2015, Luật Xử lý vi phạm hành chính. Điểm từng câu chưa được công bố nên trang chia đều 70 điểm cho 60 câu. Phần luyện theo chương lấy từ 8 bộ 200 câu của CEP (Chương III, IV, VI, VIII, XII, XIII, XVIII, XIX; đáp án theo bảng đáp án của CEP) và hai bộ câu hỏi Word về Nhà nước, Pháp luật (đáp án đã soát lại, bỏ 17 câu thiếu phương án hoặc có hai đáp án đúng).</p>
   </div></main>`;
+  if ($('#login')) $('#login').onclick = loginBox;
+  if ($('#logout')) $('#logout').onclick = () => ask('Đăng xuất?', 'Kết quả đã lưu theo tài khoản, đăng nhập lại là xem được.', 'Đăng xuất', () => { if (window.CA4_FB) window.CA4_FB.out(); });
   document.querySelectorAll('input[name=mode]').forEach(r => r.onchange = () => { mode = r.value; store.set('ca4-mode', mode); home(); });
   document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => start(b.dataset.go));
   document.querySelectorAll('[data-mix]').forEach(b => b.onclick = () => start('mix'));
@@ -214,6 +246,7 @@ function start(id, pick) {
 }
 
 function room() {
+  scr = 'room';
   const x = ex(run);
   $('#app').innerHTML = `
   <div class="bar"><div class="wrap"><span class="nm">${esc(x.name)} · ${modeLabel(run.mode)}</span><span class="prog" id="prog"></span><span class="clock" id="clock" aria-live="off"></span><button class="pri" id="submit">Nộp bài</button></div></div>
@@ -286,7 +319,7 @@ function submit(auto) {
 }
 
 function result(r) {
-  clearInterval(tick); window.scrollTo(0, 0);
+  clearInterval(tick); scr = 'result'; window.scrollTo(0, 0);
   const x = ex(r), N = x.items.length;
   const st = {}; Object.keys(D.topics).forEach(t => st[t] = { n: 0, ok: 0, wrong: [] });
   x.items.forEach((it, k) => { const s = st[it.t]; s.n++; if (correct(it, r.ans[k])) s.ok++; else s.wrong.push(k); });
@@ -327,6 +360,39 @@ function rev(x, it, k, a) {
   return `<article class="rev ${ok ? 'ok' : 'no'}" id="r${k}">${stem}<div><span class="qn">Câu ${k + 1}</span> <span class="small ${ok ? '' : 'muted'}" style="color:${ok ? 'var(--olive)' : 'var(--red)'}">${ok ? 'Đúng' : empty ? 'Bỏ trống' : 'Sai'}</span> <span class="tchip">· ${esc(D.topics[it.t])}</span></div><p style="margin:6px 0 8px">${esc(it.q)}</p>${body}<div class="exp">${it.e ? `<b>Giải thích.</b> ${esc(it.e)}` : `<b>Đáp án theo tài liệu gốc.</b> Tài liệu không kèm lời giải câu này. Xem tóm tắt chuyên đề "${esc(D.topics[it.t])}" ở mục Kiến thức cần ôn.`}</div></article>`;
 }
 
+function loginBox() {
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<form role="dialog" aria-modal="true" style="background:var(--bg);border-radius:16px;padding:22px;max-width:440px;width:100%"><h3>Đăng nhập</h3><p class="small muted">Lần đầu thì đặt ID và mật khẩu rồi bấm "Tạo tài khoản". Máy khác nhập đúng ID và mật khẩu là ra kết quả cũ. Web không có chức năng lấy lại mật khẩu, nhớ ghi lại.</p>
+  <label>ID<input id="uId" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="30" placeholder="ví dụ: hieu2812"></label>
+  <label>Mật khẩu<input id="uPw" type="password" autocomplete="current-password" minlength="6"></label>
+  <p class="err" id="uErr" role="alert"></p>
+  <div class="row"><button type="button" id="uNo">Đóng</button><button type="button" id="uNew">Tạo tài khoản</button><button class="pri" id="uIn">Đăng nhập</button></div></form>`;
+  document.body.appendChild(m);
+  const f = m.querySelector('form'), err = t => { m.querySelector('#uErr').textContent = t; };
+  const go = kind => {
+    const id = m.querySelector('#uId').value.trim().toLowerCase(), pw = m.querySelector('#uPw').value;
+    if (!/^[a-z0-9._-]{3,30}$/.test(id)) return err('ID dài 3 đến 30 ký tự, chỉ gồm chữ không dấu, số, dấu chấm, gạch ngang, gạch dưới.');
+    if (pw.length < 6) return err('Mật khẩu cần ít nhất 6 ký tự.');
+    if (!window.CA4_FB) return err('Chưa tải được phần đăng nhập. Kiểm tra mạng rồi tải lại trang.');
+    err(kind === 'new' ? 'Đang tạo tài khoản...' : 'Đang đăng nhập...');
+    m.querySelectorAll('button').forEach(b => b.disabled = true);
+    window.CA4_FB[kind === 'new' ? 'signup' : 'login'](id, pw).then(() => m.remove()).catch(e => {
+      m.querySelectorAll('button').forEach(b => b.disabled = false);
+      const c = e && e.code || '';
+      err(c.includes('email-already-in-use') ? 'ID này đã có người dùng. Nếu là của bạn thì bấm Đăng nhập, nếu không thì chọn ID khác.'
+        : /invalid-credential|wrong-password|user-not-found|invalid-login/.test(c) ? 'Sai ID hoặc mật khẩu. Chưa có tài khoản thì bấm Tạo tài khoản.'
+        : c.includes('weak-password') ? 'Mật khẩu cần ít nhất 6 ký tự.'
+        : c.includes('too-many-requests') ? 'Thử sai nhiều lần, đợi vài phút rồi thử lại.'
+        : c.includes('network') ? 'Không kết nối được máy chủ. Kiểm tra mạng.'
+        : 'Không đăng nhập được (' + (c || e.message) + ').');
+    });
+  };
+  f.onsubmit = e => { e.preventDefault(); go('in'); };
+  m.querySelector('#uNew').onclick = () => go('new');
+  m.querySelector('#uNo').onclick = () => m.remove();
+  m.querySelector('#uId').focus();
+}
+
 function ask(title, text, okLabel, onOk) {
   const m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = `<div role="dialog" aria-modal="true"><h3>${esc(title)}</h3><p>${esc(text)}</p><div class="row"><button id="mNo">Quay lại</button><button class="pri" id="mOk">${esc(okLabel)}</button></div></div>`;
@@ -345,6 +411,27 @@ Promise.resolve(window.CA4_DATA).then(d => {
   else home();
 }).catch(e => { $('#app').innerHTML = '<div class="band"><div class="wrap"><h1>Phòng thi CA4</h1><p>Không tải được dữ liệu đề (' + esc(e.message) + '). Tải lại trang.</p></div></div>'; });
 }
+</script>
+<script type="module">
+// Firebase dự án onthica4: Authentication (email/mật khẩu, email dạng <ID>@onthica4.app) + Firestore users/{uid}.
+// Quy tắc Firestore: chỉ chủ tài khoản đọc, ghi được users/{uid} của mình.
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import { getFirestore, doc, getDoc, setDoc } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+const app = initializeApp({ apiKey: 'AIzaSyCMrvCPys-4flruR0ssyZGvHtx9Sg_r1D4', authDomain: 'onthica4.firebaseapp.com', projectId: 'onthica4', storageBucket: 'onthica4.firebasestorage.app', messagingSenderId: '124362091602', appId: '1:124362091602:web:8e28ea3b1e5de305d7c38b' });
+const auth = getAuth(app), db = getFirestore(app);
+const mail = id => id + '@onthica4.app';
+window.CA4_FB = {
+  save: (uid, o) => setDoc(doc(db, 'users', uid), o),
+  login: (id, pw) => signInWithEmailAndPassword(auth, mail(id), pw),
+  signup: (id, pw) => createUserWithEmailAndPassword(auth, mail(id), pw),
+  out: () => signOut(auth)
+};
+onAuthStateChanged(auth, async u => {
+  let remote = null;
+  if (u) { try { const s = await getDoc(doc(db, 'users', u.uid)); if (s.exists()) remote = JSON.parse(s.data().data || '{}'); } catch (e) { remote = undefined; } }
+  if (window.CA4_onUser) window.CA4_onUser(u, remote);
+});
 </script>
 </body>
 </html>

@@ -149,8 +149,9 @@ let USER = null, cloudOk = false, scr = '', syncT = null;
 const ns = k => USER && k !== 'ca4-mode' ? 'u:' + USER.uid + ':' + k : k;
 const raw = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
 const store = { get(k, d) { return raw(ns(k), d); }, set(k, v) { try { localStorage.setItem(ns(k), JSON.stringify(v)); } catch (e) {} sync(k); }, del(k) { try { localStorage.removeItem(ns(k)); } catch (e) {} sync(k); } };
-const pushCloud = () => { if (USER && cloudOk && window.CA4_FB) window.CA4_FB.save(USER.uid, { name: USER.name, data: JSON.stringify({ hist: store.get('ca4-hist', []), run: store.get('ca4-run', null) }), upd: Date.now() }).catch(() => {}); };
-const sync = k => { if (!USER || (k !== 'ca4-hist' && k !== 'ca4-run')) return; clearTimeout(syncT); syncT = setTimeout(pushCloud, k === 'ca4-hist' ? 0 : 1500); };
+const pushCloud = () => { clearTimeout(syncT); syncT = null; if (USER && cloudOk && window.CA4_FB) window.CA4_FB.save(USER.uid, { name: USER.name, data: JSON.stringify({ hist: store.get('ca4-hist', []), run: store.get('ca4-run', null), paused: store.get('ca4-paused', []) }), upd: raw(ns('ca4-upd'), Date.now()) }).catch(() => {}); };
+const sync = k => { if (!USER || !['ca4-hist', 'ca4-run', 'ca4-paused'].includes(k)) return; try { localStorage.setItem(ns('ca4-upd'), Date.now()); } catch (e) {} clearTimeout(syncT); syncT = setTimeout(pushCloud, k === 'ca4-hist' ? 0 : 1500); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && syncT) pushCloud(); });
 // Gọi từ phần Firebase khi trạng thái đăng nhập đổi. remote: dữ liệu trên mạng ({hist, run}), null nếu tài khoản mới, undefined nếu không đọc được.
 window.CA4_onUser = (u, remote) => {
   USER = u ? { uid: u.uid, name: u.email.split('@')[0] } : null;
@@ -162,9 +163,13 @@ window.CA4_onUser = (u, remote) => {
     [...((remote && remote.hist) || []), ...mine, ...anonH].forEach(h => { const o = seen.get(h.at); if (!o || (h.r && !o.r)) seen.set(h.at, h); });
     const hist = [...seen.values()].sort((a, b) => a.at - b.at).slice(-40);
     hist.slice(0, -8).forEach(h => { delete h.r; });
-    const runs = [remote ? remote.run : store.get('ca4-run', null), anonR].filter(Boolean).sort((a, b) => b.start - a.start);
-    try { localStorage.removeItem('ca4-hist'); localStorage.removeItem('ca4-run'); } catch (e) {}
+    const useRemote = remote && (remote.upd || 0) >= raw(ns('ca4-upd'), 0);
+    const runs = [useRemote ? remote.run : store.get('ca4-run', null), anonR].filter(Boolean).sort((a, b) => b.start - a.start);
+    const pm = new Map();
+    [...(useRemote ? remote.paused || [] : store.get('ca4-paused', [])), ...raw('ca4-paused', [])].forEach(r => { if (!runs[0] || r.start !== runs[0].start) pm.set(r.start, r); });
+    try { ['ca4-hist', 'ca4-run', 'ca4-paused'].forEach(k => localStorage.removeItem(k)); } catch (e) {}
     store.set('ca4-hist', hist);
+    store.set('ca4-paused', [...pm.values()].sort((a, b) => a.paused - b.paused).slice(-20));
     if (runs[0]) store.set('ca4-run', runs[0]); else store.del('ca4-run');
   }
   if (D && scr === 'home') home();
@@ -186,6 +191,22 @@ const makePick = () => {
 };
 const nOf = o => o.n || 60;
 const save = () => { if (run) store.set('ca4-run', run); };
+// Tạm dừng: chuyển bài đang làm sang danh sách ca4-paused, ghi lại thời gian còn lại (left) để đồng hồ không chạy khi dừng.
+const pauseStored = () => {
+  const r = store.get('ca4-run', null); if (!r) return;
+  r.left = Math.max(0, r.end - Date.now()); r.paused = Date.now(); delete r.end;
+  const ps = store.get('ca4-paused', []).filter(p => p.start !== r.start); ps.push(r);
+  store.set('ca4-paused', ps.slice(-20)); store.del('ca4-run');
+};
+const resume = start => {
+  const go = () => {
+    const ps = store.get('ca4-paused', []), r = ps.find(p => p.start === start); if (!r) return home();
+    store.set('ca4-paused', ps.filter(p => p.start !== start));
+    r.end = Date.now() + r.left; delete r.left; delete r.paused;
+    run = r; save(); room();
+  };
+  if (store.get('ca4-run', null)) ask('Đang có bài làm dở', 'Bài đó sẽ được tạm dừng, làm tiếp được ở mục Lịch sử làm bài.', 'Tạm dừng bài đó', () => { pauseStored(); go(); }); else go();
+};
 
 function correct(it, a) {
   if (a == null || a === '') return false;
@@ -198,6 +219,8 @@ function home() {
   const hist = store.get('ca4-hist', []);
   let saved = store.get('ca4-run', null);
   if (saved && !ex(saved)) { store.del('ca4-run'); saved = null; }
+  const paused = store.get('ca4-paused', []).filter(p => ex(p)).sort((a, b) => b.paused - a.paused);
+  const done = r => r.ans.filter(a => a != null && a !== '').length;
   const best = id => { const h = hist.filter(x => x.id === id); return h.length ? Math.max(...h.map(x => x.ok)) : null; };
   const full = D.exams.filter(x => x.kind === 'full');
   const nBank = D.chapters.reduce((s, c) => s + c.n, 0);
@@ -210,7 +233,7 @@ function home() {
     <div class="acct">${USER ? `<span>Tài khoản: <b>${esc(USER.name)}</b>. ${cloudOk ? 'Kết quả lưu theo tài khoản, đăng nhập máy khác vẫn xem được.' : 'Chưa kết nối được máy chủ, kết quả tạm lưu trên máy này.'}</span><button id="logout">Đăng xuất</button>` : `<span>Chưa đăng nhập: kết quả chỉ lưu trên máy này.</span><button id="login">Đăng nhập hoặc tạo tài khoản</button>`}</div>
   </div></header>
   <main class="band"><div class="wrap">
-    ${saved ? `<div class="resume"><div><b>Bài đang làm dở: ${esc(ex(saved).name)}</b><div class="small muted">Còn ${fmt(saved.end - Date.now())}. Đồng hồ vẫn chạy khi bạn rời trang.</div></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="pri" id="cont">Làm tiếp</button><button id="drop">Bỏ bài này</button></div></div>` : ''}
+    ${saved ? `<div class="resume"><div><b>Bài đang làm dở: ${esc(ex(saved).name)}</b><div class="small muted">Còn ${fmt(saved.end - Date.now())}. Đồng hồ vẫn chạy khi bạn rời trang; bấm Tạm dừng để dừng đồng hồ.</div></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="pri" id="cont">Làm tiếp</button><button id="pause2">Tạm dừng</button><button id="drop">Bỏ bài này</button></div></div>` : ''}
     <h2 style="margin-top:22px">Chọn cách thi</h2>
     <div class="modes">${Object.entries(MODES).map(([k, m]) => `<label class="mode ${k === mode ? 'on' : ''}"><input type="radio" name="mode" value="${k}" ${k === mode ? 'checked' : ''}><span><b>${m.label}</b><br><span class="small muted">${m.note}</span></span></label>`).join('')}</div>
     <p class="small muted">Đề thi thật: 150 phút cho cả tự luận 30 điểm và trắc nghiệm 70 điểm (Bộ Công an, cấu trúc đề 2026). Mốc 90 phút cho riêng trắc nghiệm là gợi ý, chừa khoảng 60 phút cho bài viết.</p>
@@ -220,6 +243,7 @@ function home() {
     <p class="small muted">${nBank} câu một lựa chọn, ${D.chapters.length} bộ. Mỗi đề tối đa 40 câu, 1,5 phút một câu, nộp bài mới hiện đáp án. Bộ CEP có bảng đáp án gốc, lời giải ngắn từng câu do người soạn viết; hai bộ Word đã được soát lại đáp án, câu sửa có ghi lý do.</p>
     <div class="chaps">${D.chapters.map(c => `<div class="chap"><div><h3>${esc(c.name)}</h3><span class="small muted">${esc(c.src)} · ${c.n} câu</span></div><div class="parts">${c.parts.map((p, i) => { const b = best(p.id), x = byId(p.id); return `<button data-go="${p.id}" aria-label="${esc(x.name)}">${c.parts.length > 1 ? 'Đề ' + (i + 1) : 'Làm đề'}<span class="s">${b == null ? 'câu ' + p.from + '-' + p.to : b + '/' + x.items.length}</span></button>`; }).join('')}</div></div>`).join('')}</div>
     <h2 style="margin-top:34px">Lịch sử làm bài</h2>
+    ${paused.length ? `<h3 id="paused" style="margin-top:16px">Bài tạm dừng</h3><div class="scroll"><table><thead><tr><th>Tạm dừng lúc</th><th>Đề</th><th>Cách thi</th><th class="n">Đã làm</th><th class="n">Thời gian còn</th><th></th></tr></thead><tbody>${paused.map(p => `<tr><td>${today(p.paused)}</td><td>${esc(ex(p).name)}</td><td>${modeLabel(p.mode)}</td><td class="n">${done(p)}/${nOf(p)}</td><td class="n">${fmt(p.left)}</td><td style="white-space:nowrap"><button class="pri" data-res="${p.start}">Tiếp tục</button> <button data-pdel="${p.start}">Bỏ</button></td></tr>`).join('')}</tbody></table></div><h3 style="margin-top:22px">Bài đã nộp</h3>` : ''}
     ${hist.length ? `<div class="scroll"><table><thead><tr><th>Thời gian</th><th>Đề</th><th>Cách thi</th><th class="n">Đúng</th><th class="n">Điểm /70</th><th class="n">Thời gian làm</th><th></th></tr></thead><tbody>${hist.slice().reverse().map((h, i) => { const x = byId(h.id); return `<tr><td>${today(h.at)}</td><td>${esc(h.id === 'mix' ? 'Đề trộn ngẫu nhiên' : x ? x.name : h.id)}</td><td>${modeLabel(h.mode)}</td><td class="n">${h.ok}/${nOf(h)}</td><td class="n">${(h.ok * 70 / nOf(h)).toFixed(2)}</td><td class="n">${fmt(h.used)}</td><td>${h.r && (h.id === 'mix' || x) ? `<button data-rev="${hist.length - 1 - i}">Xem lại</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<p class="muted">Chưa có bài nào. Kết quả lưu trên trình duyệt này.</p>'}
     <p class="small muted" style="margin-top:30px">Đề minh họa là đề gốc Bộ Công an công bố ngày 17/6/2026 (không có đáp án chính thức; đáp án ở đây do người soạn giải). Bốn đề luyện tự soạn theo cấu trúc 2026, đáp án và lời giải đối chiếu Hiến pháp 2013 (sửa đổi 2025), Bộ luật Dân sự 2015, Bộ luật Hình sự 2015, Luật Xử lý vi phạm hành chính. Điểm từng câu chưa được công bố nên trang chia đều 70 điểm cho 60 câu. Phần luyện theo chương lấy từ 8 bộ 200 câu của CEP (Chương III, IV, VI, VIII, XII, XIII, XVIII, XIX; đáp án theo bảng đáp án của CEP) và hai bộ câu hỏi Word về Nhà nước, Pháp luật (đáp án đã soát lại, bỏ 17 câu thiếu phương án hoặc có hai đáp án đúng).</p>
   </div></main>`;
@@ -229,7 +253,9 @@ function home() {
   document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => start(b.dataset.go));
   document.querySelectorAll('[data-mix]').forEach(b => b.onclick = () => start('mix'));
   document.querySelectorAll('[data-rev]').forEach(b => b.onclick = () => { const h = store.get('ca4-hist', [])[+b.dataset.rev]; view = { filter: 'all' }; result(h.r); });
-  if (saved) { $('#cont').onclick = () => { run = saved; room(); }; $('#drop').onclick = () => ask('Bỏ bài đang làm?', 'Các câu đã chọn sẽ bị xóa, không tính vào lịch sử.', 'Bỏ bài', () => { store.del('ca4-run'); home(); }); }
+  document.querySelectorAll('[data-res]').forEach(b => b.onclick = () => resume(+b.dataset.res));
+  document.querySelectorAll('[data-pdel]').forEach(b => b.onclick = () => ask('Bỏ bài tạm dừng?', 'Các câu đã chọn của bài này sẽ bị xóa, không tính vào lịch sử.', 'Bỏ bài', () => { store.set('ca4-paused', store.get('ca4-paused', []).filter(p => p.start !== +b.dataset.pdel)); home(); }));
+  if (saved) { $('#pause2').onclick = () => { pauseStored(); home(); }; $('#cont').onclick = () => { run = saved; room(); }; $('#drop').onclick = () => ask('Bỏ bài đang làm?', 'Các câu đã chọn sẽ bị xóa, không tính vào lịch sử.', 'Bỏ bài', () => { store.del('ca4-run'); home(); }); }
 }
 
 function start(id, pick) {
@@ -242,17 +268,18 @@ function start(id, pick) {
     run = { id, pick, n, mode: m, start: now, end: now + min * 60000, ans: Array(n).fill(null), flag: Array(n).fill(false), cur: m === 'full' ? -1 : 0, essay: '' };
     save(); room();
   };
-  if (store.get('ca4-run', null)) ask('Đang có bài làm dở', 'Bắt đầu đề mới sẽ xóa bài làm dở.', 'Bắt đầu đề mới', go); else go();
+  if (store.get('ca4-run', null)) ask('Đang có bài làm dở', 'Bài đó sẽ được tạm dừng, làm tiếp được ở mục Lịch sử làm bài.', 'Tạm dừng bài đó', () => { pauseStored(); go(); }); else go();
 }
 
 function room() {
   scr = 'room';
   const x = ex(run);
   $('#app').innerHTML = `
-  <div class="bar"><div class="wrap"><span class="nm">${esc(x.name)} · ${modeLabel(run.mode)}</span><span class="prog" id="prog"></span><span class="clock" id="clock" aria-live="off"></span><button class="pri" id="submit">Nộp bài</button></div></div>
+  <div class="bar"><div class="wrap"><span class="nm">${esc(x.name)} · ${modeLabel(run.mode)}</span><span class="prog" id="prog"></span><span class="clock" id="clock" aria-live="off"></span><button id="pause">Tạm dừng</button><button class="pri" id="submit">Nộp bài</button></div></div>
   <main class="band"><div class="wrap room"><section id="main"></section>
   <aside class="side"><h3>Phiếu trả lời</h3><div class="legend"><span><i style="background:var(--olive);border-color:var(--olive)"></i>Đã làm</span><span><i></i>Chưa làm</span><span><i style="box-shadow:inset 0 0 0 3px var(--gold)"></i>Xem lại</span></div><div class="grid" id="grid"></div>${run.mode === 'full' ? '<button id="toEssay" style="width:100%;margin-top:12px">Phần I: tự luận</button>' : ''}<p class="small muted" style="margin-bottom:0">Phím tắt: A, B, C, D chọn đáp án; mũi tên trái, phải chuyển câu.</p></aside></div></main>`;
   $('#submit').onclick = () => { const left = run.ans.filter(a => a == null || a === '').length; ask('Nộp bài?', left ? `Còn ${left} câu chưa làm. Còn ${fmt(run.end - Date.now())}.` : `Bạn đã làm đủ ${nOf(run)} câu. Còn ${fmt(run.end - Date.now())}.`, 'Nộp bài', submit); };
+  $('#pause').onclick = () => ask('Tạm dừng bài thi?', 'Đồng hồ dừng lại (còn ' + fmt(run.end - Date.now()) + '). Làm tiếp ở mục Lịch sử làm bài trên trang đề.', 'Tạm dừng', () => { clearInterval(tick); save(); pauseStored(); run = null; home(); document.getElementById('paused')?.scrollIntoView({ block: 'start' }); });
   if ($('#toEssay')) $('#toEssay').onclick = () => { run.cur = -1; save(); draw(); };
   draw();
   clearInterval(tick); tick = setInterval(clock, 1000); clock();
@@ -429,7 +456,7 @@ window.CA4_FB = {
 };
 onAuthStateChanged(auth, async u => {
   let remote = null;
-  if (u) { try { const s = await getDoc(doc(db, 'users', u.uid)); if (s.exists()) remote = JSON.parse(s.data().data || '{}'); } catch (e) { remote = undefined; } }
+  if (u) { try { const s = await getDoc(doc(db, 'users', u.uid)); if (s.exists()) remote = Object.assign(JSON.parse(s.data().data || '{}'), { upd: s.data().upd || 0 }); } catch (e) { remote = undefined; } }
   if (window.CA4_onUser) window.CA4_onUser(u, remote);
 });
 </script>
